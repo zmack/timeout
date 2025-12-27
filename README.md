@@ -6,6 +6,8 @@ A simple, reliable command-line utility to run commands with time limits, writte
 
 `timeout` runs a command and kills it if it takes longer than a specified duration. If the command completes within the time limit, it returns the command's exit code. If the timeout expires, it sends SIGKILL (-9) to the process and exits with code 124.
 
+**Implementation:** Uses POSIX signals (SIGALRM) for zero-overhead timeout enforcement - no polling, no threads, zero CPU usage while waiting.
+
 ## Installation
 
 ### Prerequisites
@@ -42,9 +44,11 @@ timeout <seconds> <command> [args...]
 
 ### Arguments
 
-- `<seconds>`: Timeout duration in seconds (supports decimals like 0.5 or 1.5)
+- `<seconds>`: Timeout duration in seconds (accepts decimals but rounds down to nearest integer)
 - `<command>`: The command to run
 - `[args...]`: Optional arguments to pass to the command
+
+**Note:** Due to using `alarm()` for timeout enforcement, fractional seconds are rounded down. For example, `timeout 1.9 sleep 5` will use a 1-second timeout.
 
 ### Exit codes
 
@@ -69,9 +73,9 @@ timeout 2 sh -c 'echo "Starting"; sleep 5; echo "Done"'
 # Prints: timeout: process killed after 2 seconds
 # Exits with code 124
 
-# Use decimal seconds
-timeout 0.5 ping -c 1 google.com
-# Quick timeout for fast operations
+# Decimal seconds (rounded down - 0.5 becomes 1 second minimum)
+timeout 1.5 sleep 1
+# Uses 1 second timeout (1.5 rounds down to 1)
 ```
 
 ## Development

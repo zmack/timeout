@@ -25,8 +25,6 @@ pub fn main() !void {
         std.process.exit(1);
     };
 
-    const timeout_ns: u64 = @intFromFloat(timeout_seconds * std.time.ns_per_s);
-
     // Prepare child process
     var child = std.process.Child.init(args[2..], allocator);
     child.stdin_behavior = .Inherit;
@@ -35,42 +33,55 @@ pub fn main() !void {
 
     try child.spawn();
 
-    // Poll for completion with timeout using non-blocking waitpid
-    const start_time = std.time.nanoTimestamp();
-    const poll_interval_ns: u64 = 10 * std.time.ns_per_ms; // Check every 10ms
-
-    while (true) {
-        // Non-blocking check if child exited
-        const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
-
-        if (result.pid != 0) {
-            // Process exited - decode and return its status
-            const status = result.status;
-            if (std.posix.W.IFEXITED(status)) {
-                std.process.exit(std.posix.W.EXITSTATUS(status));
-            } else if (std.posix.W.IFSIGNALED(status)) {
-                std.process.exit(@intCast(128 + std.posix.W.TERMSIG(status)));
-            } else if (std.posix.W.IFSTOPPED(status)) {
-                std.process.exit(@intCast(128 + std.posix.W.STOPSIG(status)));
-            } else {
-                std.process.exit(@intCast(status));
-            }
+    // Set up SIGALRM to interrupt waitpid after timeout
+    // We use a simple handler that does nothing - we just need the signal to interrupt
+    const handler = struct {
+        fn alarmHandler(sig: c_int) callconv(std.builtin.CallingConvention.c) void {
+            _ = sig;
+            // Do nothing - just interrupt the blocking waitpid
         }
+    }.alarmHandler;
 
-        // Check if timeout expired
-        const elapsed = std.time.nanoTimestamp() - start_time;
-        if (elapsed >= timeout_ns) {
-            // Timeout expired, send SIGKILL to the process
-            std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-            // Reap the killed process
-            _ = std.posix.waitpid(child.id, 0);
-            try stderr.print("timeout: process killed after {d} seconds\n", .{timeout_seconds});
-            try stderr.flush();
-            std.process.exit(124);
-        }
+    var sa = std.posix.Sigaction{
+        .handler = .{ .handler = handler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.ALRM, &sa, null);
 
-        // Sleep briefly before checking again
-        std.Thread.sleep(poll_interval_ns);
+    // Set alarm for timeout (alarm() takes seconds as u32, rounds down)
+    const timeout_secs: u32 = @intFromFloat(timeout_seconds);
+    _ = std.c.alarm(if (timeout_secs == 0) 1 else timeout_secs);
+
+    // Blocking wait for child process using raw C waitpid (doesn't auto-retry on EINTR)
+    var status: c_int = undefined;
+    const wait_result = std.c.waitpid(child.id, &status, 0);
+
+    if (wait_result < 0) {
+        // waitpid was interrupted by signal (timeout)
+        // Cancel alarm and kill the child
+        _ = std.c.alarm(0);
+        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+        // Reap the killed process
+        _ = std.c.waitpid(child.id, &status, 0);
+        try stderr.print("timeout: process killed after {d} seconds\n", .{timeout_seconds});
+        try stderr.flush();
+        std.process.exit(124);
+    }
+
+    // Cancel the alarm if child exited before timeout
+    _ = std.c.alarm(0);
+
+    // Process exited normally - decode and return its status
+    const result_status: u32 = @bitCast(status);
+    if (std.posix.W.IFEXITED(result_status)) {
+        std.process.exit(std.posix.W.EXITSTATUS(result_status));
+    } else if (std.posix.W.IFSIGNALED(result_status)) {
+        std.process.exit(@intCast(128 + std.posix.W.TERMSIG(result_status)));
+    } else if (std.posix.W.IFSTOPPED(result_status)) {
+        std.process.exit(@intCast(128 + std.posix.W.STOPSIG(result_status)));
+    } else {
+        std.process.exit(@intCast(result_status));
     }
 }
 
