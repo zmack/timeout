@@ -35,50 +35,42 @@ pub fn main() !void {
 
     try child.spawn();
 
-    // Context for the wait thread
-    const WaitContext = struct {
-        child_ptr: *std.process.Child,
-        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        term: ?std.process.Child.Term = null,
-        mutex: std.Thread.Mutex = .{},
-    };
+    // Poll for completion with timeout using non-blocking waitpid
+    const start_time = std.time.nanoTimestamp();
+    const poll_interval_ns: u64 = 10 * std.time.ns_per_ms; // Check every 10ms
 
-    var wait_ctx = WaitContext{ .child_ptr = &child };
+    while (true) {
+        // Non-blocking check if child exited
+        const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
 
-    // Spawn a thread to wait for the child process
-    const wait_thread = try std.Thread.spawn(.{}, struct {
-        fn waitForChild(ctx: *WaitContext) void {
-            const term = ctx.child_ptr.wait() catch return;
-            ctx.mutex.lock();
-            defer ctx.mutex.unlock();
-            ctx.term = term;
-            ctx.done.store(true, .release);
+        if (result.pid != 0) {
+            // Process exited - decode and return its status
+            const status = result.status;
+            if (std.posix.W.IFEXITED(status)) {
+                std.process.exit(std.posix.W.EXITSTATUS(status));
+            } else if (std.posix.W.IFSIGNALED(status)) {
+                std.process.exit(@intCast(128 + std.posix.W.TERMSIG(status)));
+            } else if (std.posix.W.IFSTOPPED(status)) {
+                std.process.exit(@intCast(128 + std.posix.W.STOPSIG(status)));
+            } else {
+                std.process.exit(@intCast(status));
+            }
         }
-    }.waitForChild, .{&wait_ctx});
 
-    // Wait for timeout or completion
-    std.Thread.sleep(timeout_ns);
+        // Check if timeout expired
+        const elapsed = std.time.nanoTimestamp() - start_time;
+        if (elapsed >= timeout_ns) {
+            // Timeout expired, send SIGKILL to the process
+            std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+            // Reap the killed process
+            _ = std.posix.waitpid(child.id, 0);
+            try stderr.print("timeout: process killed after {d} seconds\n", .{timeout_seconds});
+            try stderr.flush();
+            std.process.exit(124);
+        }
 
-    if (!wait_ctx.done.load(.acquire)) {
-        // Timeout expired, send SIGKILL to the process
-        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-        wait_thread.join();
-        try stderr.print("timeout: process killed after {d} seconds\n", .{timeout_seconds});
-        try stderr.flush();
-        std.process.exit(124);
-    }
-
-    // Process completed within timeout
-    wait_thread.join();
-    wait_ctx.mutex.lock();
-    const term = wait_ctx.term.?;
-    wait_ctx.mutex.unlock();
-
-    switch (term) {
-        .Exited => |code| std.process.exit(code),
-        .Signal => |sig| std.process.exit(128 + @as(u8, @intCast(sig))),
-        .Stopped => |sig| std.process.exit(128 + @as(u8, @intCast(sig))),
-        .Unknown => |code| std.process.exit(@intCast(code)),
+        // Sleep briefly before checking again
+        std.Thread.sleep(poll_interval_ns);
     }
 }
 
@@ -93,38 +85,28 @@ test "command completes within timeout" {
     try child.spawn();
 
     const timeout_ns: u64 = 1 * std.time.ns_per_s; // 1 second timeout
+    const start_time = std.time.nanoTimestamp();
+    const poll_interval_ns: u64 = 10 * std.time.ns_per_ms;
 
-    const WaitContext = struct {
-        child_ptr: *std.process.Child,
-        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        term: ?std.process.Child.Term = null,
-        mutex: std.Thread.Mutex = .{},
-    };
-
-    var wait_ctx = WaitContext{ .child_ptr = &child };
-
-    const wait_thread = try std.Thread.spawn(.{}, struct {
-        fn waitForChild(ctx: *WaitContext) void {
-            const term = ctx.child_ptr.wait() catch return;
-            ctx.mutex.lock();
-            defer ctx.mutex.unlock();
-            ctx.term = term;
-            ctx.done.store(true, .release);
+    var completed = false;
+    while (true) {
+        const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+        if (result.pid != 0) {
+            completed = true;
+            // Should exit normally with code 0
+            try std.testing.expect(std.posix.W.IFEXITED(result.status));
+            try std.testing.expectEqual(@as(u8, 0), std.posix.W.EXITSTATUS(result.status));
+            break;
         }
-    }.waitForChild, .{&wait_ctx});
 
-    std.Thread.sleep(timeout_ns);
+        const elapsed = std.time.nanoTimestamp() - start_time;
+        if (elapsed >= timeout_ns) break;
 
-    // Should complete within timeout
-    try std.testing.expect(wait_ctx.done.load(.acquire));
-    wait_thread.join();
+        std.Thread.sleep(poll_interval_ns);
+    }
 
-    wait_ctx.mutex.lock();
-    const term = wait_ctx.term.?;
-    wait_ctx.mutex.unlock();
-
-    // Should exit normally with code 0
-    try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+    // Should have completed within timeout
+    try std.testing.expect(completed);
 }
 
 test "command exceeds timeout and gets killed" {
@@ -138,40 +120,31 @@ test "command exceeds timeout and gets killed" {
     try child.spawn();
 
     const timeout_ns: u64 = @intFromFloat(0.2 * std.time.ns_per_s); // 0.2 second timeout
+    const start_time = std.time.nanoTimestamp();
+    const poll_interval_ns: u64 = 10 * std.time.ns_per_ms;
 
-    const WaitContext = struct {
-        child_ptr: *std.process.Child,
-        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        term: ?std.process.Child.Term = null,
-        mutex: std.Thread.Mutex = .{},
-    };
-
-    var wait_ctx = WaitContext{ .child_ptr = &child };
-
-    const wait_thread = try std.Thread.spawn(.{}, struct {
-        fn waitForChild(ctx: *WaitContext) void {
-            const term = ctx.child_ptr.wait() catch return;
-            ctx.mutex.lock();
-            defer ctx.mutex.unlock();
-            ctx.term = term;
-            ctx.done.store(true, .release);
+    var timed_out = false;
+    while (true) {
+        const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+        if (result.pid != 0) {
+            // Process completed - shouldn't happen in this test
+            break;
         }
-    }.waitForChild, .{&wait_ctx});
 
-    std.Thread.sleep(timeout_ns);
+        const elapsed = std.time.nanoTimestamp() - start_time;
+        if (elapsed >= timeout_ns) {
+            // Timeout - kill the process
+            timed_out = true;
+            std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+            _ = std.posix.waitpid(child.id, 0); // Reap
+            break;
+        }
 
-    // Should NOT be done yet
-    const timed_out = !wait_ctx.done.load(.acquire);
-
-    if (timed_out) {
-        // Kill the process
-        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-        wait_thread.join();
-        try std.testing.expect(true); // Successfully killed
-    } else {
-        wait_thread.join();
-        try std.testing.expect(false); // Should have timed out
+        std.Thread.sleep(poll_interval_ns);
     }
+
+    // Should have timed out and been killed
+    try std.testing.expect(timed_out);
 }
 
 test "instant command with timeout" {
@@ -185,29 +158,23 @@ test "instant command with timeout" {
     try child.spawn();
 
     const timeout_ns: u64 = 1 * std.time.ns_per_s;
+    const start_time = std.time.nanoTimestamp();
+    const poll_interval_ns: u64 = 10 * std.time.ns_per_ms;
 
-    const WaitContext = struct {
-        child_ptr: *std.process.Child,
-        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        term: ?std.process.Child.Term = null,
-        mutex: std.Thread.Mutex = .{},
-    };
-
-    var wait_ctx = WaitContext{ .child_ptr = &child };
-
-    const wait_thread = try std.Thread.spawn(.{}, struct {
-        fn waitForChild(ctx: *WaitContext) void {
-            const term = ctx.child_ptr.wait() catch return;
-            ctx.mutex.lock();
-            defer ctx.mutex.unlock();
-            ctx.term = term;
-            ctx.done.store(true, .release);
+    var completed = false;
+    while (true) {
+        const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+        if (result.pid != 0) {
+            completed = true;
+            break;
         }
-    }.waitForChild, .{&wait_ctx});
 
-    std.Thread.sleep(timeout_ns);
+        const elapsed = std.time.nanoTimestamp() - start_time;
+        if (elapsed >= timeout_ns) break;
 
-    // Should definitely be done
-    try std.testing.expect(wait_ctx.done.load(.acquire));
-    wait_thread.join();
+        std.Thread.sleep(poll_interval_ns);
+    }
+
+    // Should definitely have completed
+    try std.testing.expect(completed);
 }
